@@ -3,6 +3,7 @@ on:
   push:
     branches: [main]
     tags: ['v*']
+  pull_request:
   workflow_dispatch:
 permissions:
   contents: write
@@ -11,71 +12,36 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install deps
+      - name: Install LLVM 18
         run: |
           sudo apt-get update
-          sudo apt-get install -y llvm-18 llvm-18-dev clang-18 lld-18 xxd unzip wget git
-      - name: Download PS5 SDK
+          sudo apt-get install -y llvm-18 llvm-18-dev clang-18 lld-18 unzip wget
+      - name: Download PS5 payload SDK v0.50
         run: |
-          wget -q https://github.com/ps5-payload-dev/sdk/releases/latest/download/ps5-payload-sdk.zip
+          wget -q https://github.com/ps5-payload-dev/sdk/releases/download/v0.50/ps5-payload-sdk.zip
+          echo "2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2  ps5-payload-sdk.zip" | sha256sum -c -
           unzip -q ps5-payload-sdk.zip -d ps5-sdk
-      - name: Build PS4 SDK with firmware 13.52 support
+      - name: Build
         run: |
-          # SDK v0.9 release lacks the explicit 13.52 offsets.
-          # Pin a source revision containing them for reproducible builds.
-          git clone https://github.com/ps4-payload-dev/sdk.git ps4-sdk-src
-          git -C ps4-sdk-src checkout --detach ec404898c2829712d9b774cbf5ee6ad5c388a949
-          make -C ps4-sdk-src DESTDIR="$PWD/ps4-sdk/ps4-payload-sdk" install
-      - name: Build PS5
-        run: make ps5 PS5_PAYLOAD_SDK=$PWD/ps5-sdk/ps5-payload-sdk
-      - name: Build PS4
-        run: make ps4 PS4_PAYLOAD_SDK=$PWD/ps4-sdk/ps4-payload-sdk
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+          VERSION="${GITHUB_REF_NAME}"
+          case "$GITHUB_REF" in refs/tags/*) ;; *) VERSION="dev-${GITHUB_SHA::7}" ;; esac
+          make transfer PS5_PAYLOAD_SDK=$PWD/ps5-sdk/ps5-payload-sdk TRANSFER_VERSION="$VERSION"
+          sha256sum gta6-save-transfer.elf | tee gta6-save-transfer.elf.sha256
+      - uses: actions/upload-artifact@v4
         with:
-          name: garlic-worker
+          name: gta6-save-transfer
           path: |
-            garlic-worker-ps5.elf
-            garlic-worker-ps4.elf
-        continue-on-error: true
-      - name: Create release (on tag push only)
+            gta6-save-transfer.elf
+            gta6-save-transfer.elf.sha256
+      - name: Attach to release (tags only)
         if: ${{ startsWith(github.ref, 'refs/tags/') }}
         env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -eu
           TAG="${GITHUB_REF#refs/tags/}"
-
-          if [ "$GITHUB_SERVER_URL" = "https://github.com" ]; then
-              if ! gh release view "$TAG" >/dev/null 2>&1; then
-                  gh release create "$TAG" --verify-tag --title "$TAG" --notes ""
-              fi
-              gh release upload "$TAG" garlic-worker-ps5.elf garlic-worker-ps4.elf --clobber
-              exit 0
-          fi
-
-          API="${GITHUB_SERVER_URL}/api/v1/repos/${GITHUB_REPOSITORY}"
-          REL_ID=$(curl -fsS -H "Authorization: token $TOKEN" \
-              "$API/releases/tags/$TAG" 2>/dev/null \
-              | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("id",""))' \
-              2>/dev/null || true)
-          if [ -z "${REL_ID:-}" ]; then
-              REL_ID=$(curl -fsS -X POST -H "Authorization: token $TOKEN" \
-                  -H "Content-Type: application/json" \
-                  -d "{\"tag_name\":\"$TAG\",\"name\":\"$TAG\",\"target_commitish\":\"$GITHUB_SHA\"}" \
-                  "$API/releases" \
-                  | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
-          fi
-
-          for elf in garlic-worker-ps5.elf garlic-worker-ps4.elf; do
-              curl -fsS -H "Authorization: token $TOKEN" "$API/releases/$REL_ID/assets" \
-                  | python3 -c "import json,sys; [print(a['id']) for a in json.load(sys.stdin) if a['name']=='$elf']" \
-                  | while read aid; do
-                      [ -n "$aid" ] && curl -fsS -X DELETE -H "Authorization: token $TOKEN" \
-                          "$API/releases/$REL_ID/assets/$aid"
-                    done
-              curl -fsS -X POST -H "Authorization: token $TOKEN" \
-                  -F "attachment=@$elf" \
-                  "$API/releases/$REL_ID/assets?name=$elf"
-          done
+          PRE=""
+          case "$TAG" in *-*) PRE="--prerelease" ;; esac
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" --verify-tag $PRE --title "GTA VI Save Transfer $TAG" \
+              --notes "Built by GitHub Actions from source tag $TAG (commit ${GITHUB_SHA}). Licensed under GPL-3.0; the complete source is this repository at that tag."
+          gh release upload "$TAG" gta6-save-transfer.elf gta6-save-transfer.elf.sha256 --clobber
