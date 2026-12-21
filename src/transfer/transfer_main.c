@@ -22,9 +22,9 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  * How it works, per user and per save pair:
- *   1. The installed PPSA01547 image is backed up to BACKUP_ROOT.
- *   2. A copy of the PPSA38500 image is mounted and every file outside
+ *   1. A copy of the PPSA38500 image is mounted and every file outside
  *      sce_sys/ is copied out to a staging folder, keeping owner and mode.
+ *   2. The installed PPSA01547 image is backed up to BACKUP_ROOT.
  *   3. A copy of the PPSA01547 image is mounted, its files outside sce_sys/
  *      are replaced by the staged files, and every file is checked.
  *   4. Only then is the finished copy written back over the installed
@@ -50,6 +50,7 @@
 #include <ps5/kernel.h>
 
 #include "savedata.h"
+#include "chives_io.h"
 #include "util.h"
 #include "log.h"
 
@@ -61,8 +62,9 @@
 #define DST_TITLE   "PPSA01547"
 #define WORK_ROOT   "/data/gta6-save-transfer"
 #define STAGE_DIR   WORK_ROOT "/stage"
-#define IMAGE_DIR   WORK_ROOT "/work"
 #define BACKUP_ROOT WORK_ROOT "/backup"
+/* Images are mounted from the folder garlic-worker itself uses. */
+#define IMAGE_DIR   "/data/save_files"
 
 #define MAX_IMAGES  64
 #define MAX_ENTRIES 4096
@@ -288,6 +290,74 @@ static int install_staged(const char *mnt) {
     return 0;
 }
 
+/* ── Mounting ──────────────────────────────────────────────────── */
+static void log_image(const char *label, const char *img) {
+    struct stat st;
+    uint8_t head[16] = {0};
+    int fd = open(img, O_RDONLY);
+    if (fd >= 0) {
+        pread(fd, head, sizeof(head), 0);
+        close(fd);
+    }
+    garlic_log("[Transfer] %s image %s size=%lld head=%02x%02x%02x%02x %02x%02x%02x%02x\n",
+               label, img, stat(img, &st) == 0 ? (long long)st.st_size : -1LL,
+               head[0], head[1], head[2], head[3], head[8], head[9], head[10], head[11]);
+    chives_geometry_t g;
+    if (chives_read_image(img, &g) == 0)
+        garlic_log("[Transfer] %s geometry: version=%llu block=%u blocks=%llu fs_ext=%u mode=0x%x\n",
+                   label, (unsigned long long)g.version, g.block_size_bytes,
+                   (unsigned long long)g.block_count, g.fs_ext, g.mode_raw);
+    else
+        garlic_log("[Transfer] %s geometry: header not recognised\n", label);
+}
+
+/* Copy an installed image into IMAGE_DIR and mount it, the same way
+ * garlic-worker does (PS5PARAM read first, then save_mount). If that fails,
+ * try once more under the plain image name and a second mount point. */
+static int mount_copy(const char *label, const image_t *img, char *work, size_t work_sz) {
+    mkdir(IMAGE_DIR, 0777);
+    snprintf(work, work_sz, "%s/_work_%s", IMAGE_DIR, img->name);
+    if (copy_file(img->path, work) < 0) {
+        garlic_log("[Transfer] Copying %s image failed (errno %d)\n", label, errno);
+        unlink(work);
+        work[0] = 0;
+        return -1;
+    }
+    chmod(work, 0755);
+    log_image(label, work);
+    save_set_mount_point(0);
+    ps5param_capture_for_image(work);
+    int r = save_mount(work);
+    if (r == 0) return 0;
+    garlic_log("[Transfer] %s mount attempt 1 failed (0x%x)\n", label, r);
+
+    char alt[MAX_PATH_LEN];
+    snprintf(alt, sizeof(alt), "%s/%s", IMAGE_DIR, img->name);
+    if (rename(work, alt) < 0) {
+        garlic_log("[Transfer] Renaming %s failed (errno %d)\n", work, errno);
+        unlink(work);
+        work[0] = 0;
+        return -1;
+    }
+    snprintf(work, work_sz, "%s", alt);
+    save_set_mount_point(1);
+    ps5param_capture_for_image(work);
+    r = save_mount(work);
+    if (r == 0) return 0;
+    garlic_log("[Transfer] %s mount attempt 2 failed (0x%x)\n", label, r);
+    save_set_mount_point(0);
+    unlink(work);
+    work[0] = 0;
+    return -1;
+}
+
+static void unmount_copy(char *work) {
+    if (save_is_mounted()) save_unmount();
+    save_set_mount_point(0);
+    if (work[0]) unlink(work);
+    work[0] = 0;
+}
+
 /* ── One save pair ─────────────────────────────────────────────── */
 static void timestamp(char *out, size_t n) {
     time_t now = time(NULL);
@@ -297,9 +367,7 @@ static void timestamp(char *out, size_t n) {
 }
 
 static int transfer_pair(const char *uid, const image_t *src, const image_t *dst) {
-    char src_work[MAX_PATH_LEN], dst_work[MAX_PATH_LEN];
-    snprintf(src_work, sizeof(src_work), "%s/src_%s", IMAGE_DIR, src->name);
-    snprintf(dst_work, sizeof(dst_work), "%s/dst_%s", IMAGE_DIR, dst->name);
+    char work[MAX_PATH_LEN] = {0};
     int rc = -1;
 
     garlic_log("[Transfer] User %s: %s/%s -> %s/%s\n", uid, SRC_TITLE, src->name,
@@ -311,33 +379,16 @@ static int transfer_pair(const char *uid, const image_t *src, const image_t *dst
         return -1;
     }
 
-    /* 1. Back up the installed target image. */
-    char ts[32], backup_dir[MAX_PATH_LEN], backup[MAX_PATH_LEN];
-    timestamp(ts, sizeof(ts));
-    snprintf(backup_dir, sizeof(backup_dir), "%s/%s/%s", BACKUP_ROOT, uid, DST_TITLE);
-    mkdir_p(backup_dir);
-    snprintf(backup, sizeof(backup), "%s/%s_%s", backup_dir, ts, dst->name);
-    if (copy_file(dst->path, backup) < 0) {
-        garlic_log("[Transfer] Backup to %s failed (errno %d)\n", backup, errno);
-        return -1;
-    }
-    garlic_log("[Transfer] Backup: %s\n", backup);
-
-    /* 2. Mount a copy of the source save and stage its data. */
+    /* 1. Mount a copy of the source save and stage its data. */
     delete_recursive(STAGE_DIR);
     mkdir_p(STAGE_DIR);
     g_entry_count = 0;
-    if (copy_file(src->path, src_work) < 0) {
-        garlic_log("[Transfer] Copying source image failed (errno %d)\n", errno);
-        goto out;
-    }
-    if (save_mount(src_work) != 0) {
+    if (mount_copy(SRC_TITLE, src, work, sizeof(work)) != 0) {
         garlic_log("[Transfer] Mounting the %s save failed\n", SRC_TITLE);
         goto out;
     }
     int staged = stage_tree(save_get_mount_point(), "");
-    save_unmount();
-    unlink(src_work);
+    unmount_copy(work);
     if (staged < 0) goto out;
     int files = 0;
     for (int i = 0; i < g_entry_count; i++) files += !g_entries[i].is_dir;
@@ -347,12 +398,20 @@ static int transfer_pair(const char *uid, const image_t *src, const image_t *dst
     }
     garlic_log("[Transfer] Staged %d entries (%d files)\n", g_entry_count, files);
 
-    /* 3. Mount a copy of the target save and replace its data. */
-    if (copy_file(dst->path, dst_work) < 0) {
-        garlic_log("[Transfer] Copying target image failed (errno %d)\n", errno);
+    /* 2. Back up the installed target image before anything changes it. */
+    char ts[32], backup_dir[MAX_PATH_LEN], backup[MAX_PATH_LEN];
+    timestamp(ts, sizeof(ts));
+    snprintf(backup_dir, sizeof(backup_dir), "%s/%s/%s", BACKUP_ROOT, uid, DST_TITLE);
+    mkdir_p(backup_dir);
+    snprintf(backup, sizeof(backup), "%s/%s_%s", backup_dir, ts, dst->name);
+    if (copy_file(dst->path, backup) < 0) {
+        garlic_log("[Transfer] Backup to %s failed (errno %d)\n", backup, errno);
         goto out;
     }
-    if (save_mount(dst_work) != 0) {
+    garlic_log("[Transfer] Backup: %s\n", backup);
+
+    /* 3. Mount a copy of the target save and replace its data. */
+    if (mount_copy(DST_TITLE, dst, work, sizeof(work)) != 0) {
         garlic_log("[Transfer] Mounting the %s save failed\n", DST_TITLE);
         goto out;
     }
@@ -365,7 +424,7 @@ static int transfer_pair(const char *uid, const image_t *src, const image_t *dst
     char tmp[MAX_PATH_LEN];
     snprintf(tmp, sizeof(tmp), "%s.gst_tmp", dst->path);
     struct stat work_st, tmp_st;
-    if (stat(dst_work, &work_st) < 0 || copy_file(dst_work, tmp) < 0 ||
+    if (stat(work, &work_st) < 0 || copy_file(work, tmp) < 0 ||
         stat(tmp, &tmp_st) < 0 || tmp_st.st_size != work_st.st_size) {
         garlic_log("[Transfer] Writing %s failed (errno %d)\n", tmp, errno);
         unlink(tmp);
@@ -383,9 +442,7 @@ static int transfer_pair(const char *uid, const image_t *src, const image_t *dst
     rc = 0;
 
 out:
-    if (save_is_mounted()) save_unmount();
-    unlink(src_work);
-    unlink(dst_work);
+    unmount_copy(work);
     delete_recursive(STAGE_DIR);
     return rc;
 }
@@ -457,12 +514,14 @@ int main(void) {
     }
     setuid(0);
 
-    mkdir_p(IMAGE_DIR);
+    mkdir_p(WORK_ROOT);
+    mkdir(IMAGE_DIR, 0777);
     mkdir_p(BACKUP_ROOT);
     log_init();
     garlic_log("\n[Transfer] GTA VI Save Transfer %s (%s -> %s)\n", TRANSFER_VERSION,
                SRC_TITLE, DST_TITLE);
     garlic_log("[Transfer] Save engine: garlic-worker by earthonion (GPL-3.0)\n");
+    garlic_log("[Transfer] Firmware 0x%08x\n", kernel_get_fw_version());
 
     savedata_init();
     notify("GTA VI Save Transfer: copying %s saves into %s. Keep GTA VI closed.",

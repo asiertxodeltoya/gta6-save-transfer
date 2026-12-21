@@ -17,8 +17,8 @@ Send `gta6-save-transfer.elf` to your ELF loader. It runs once, shows its progre
 
 For every user on the console that has both saves, and for each save pair:
 
-1. Backs up the installed `PPSA01547` save to `/data/gta6-save-transfer/backup/<user>/PPSA01547/`.
-2. Mounts a copy of the `PPSA38500` save and copies out every file outside `sce_sys/`, keeping each file's owner and mode.
+1. Mounts a copy of the `PPSA38500` save and copies out every file outside `sce_sys/`, keeping each file's owner and mode.
+2. Backs up the installed `PPSA01547` save to `/data/gta6-save-transfer/backup/<user>/PPSA01547/`.
 3. Mounts a copy of the `PPSA01547` save, replaces its files outside `sce_sys/` with those files, and checks every file's size.
 4. Only when all of that succeeded, writes the finished save back over the installed `PPSA01547` save.
 

@@ -25,7 +25,7 @@ PS4_LIBS    := -lkernel -lSceSystemService -lSceUserService
 PS4_SRCS    := src/ps4/main.c src/ps4/http.c src/ps4/worker.c src/ps4/savedata.c
 
 # GTA VI Save Transfer (one-shot PPSA38500 -> PPSA01547)
-TRANSFER_VERSION ?= v1.0.0
+TRANSFER_VERSION ?= v1.0.0-test2
 TRANSFER_ELF  := gta6-save-transfer.elf
 TRANSFER_SRCS := src/transfer/transfer_main.c src/ps5/savedata.c src/ps5/chives.c \
                  src/ps5/chives_io.c src/ps5/metadata_layout.c src/ps5/pfs_rebuild.c \
