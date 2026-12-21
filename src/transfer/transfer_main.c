@@ -56,6 +56,7 @@
 #include "chives_io.h"
 #include "util.h"
 #include "log.h"
+#include "sqlite3.h"
 
 #ifndef TRANSFER_VERSION
 #define TRANSFER_VERSION "dev"
@@ -592,8 +593,125 @@ out:
     return rc;
 }
 
+/* ── Console save list (savedata.db) ───────────────────────────── */
+/* GTA VI's load menu lists manual saves from the console's save database,
+ * not from the save images, so the PPSA01547 rows are given the PPSA38500
+ * rows' description, list value and date. Nothing else in a row changes. */
+static char g_done_src[MAX_IMAGES][256], g_done_dst[MAX_IMAGES][256];
+static int g_done_count;
+
+static void log_db_row(sqlite3 *db, const char *title, const char *dir) {
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db,
+            "SELECT sub_title, user_param, mtime FROM savedata WHERE title_id=?1 AND dir_name=?2",
+            -1, &st, NULL) != SQLITE_OK)
+        return;
+    sqlite3_bind_text(st, 1, title, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, dir, -1, SQLITE_STATIC);
+    if (sqlite3_step(st) == SQLITE_ROW)
+        garlic_log("[Transfer]   db %s/%s: \"%s\" param=%lld %s\n", title, dir,
+                   sqlite3_column_text(st, 0) ? (const char *)sqlite3_column_text(st, 0) : "",
+                   (long long)sqlite3_column_int64(st, 1),
+                   sqlite3_column_text(st, 2) ? (const char *)sqlite3_column_text(st, 2) : "");
+    else
+        garlic_log("[Transfer]   db %s/%s: no row\n", title, dir);
+    sqlite3_finalize(st);
+}
+
+static void update_save_list(const char *uid) {
+    if (!g_done_count) return;
+    char db_path[MAX_PATH_LEN];
+    snprintf(db_path, sizeof(db_path), "/system_data/savedata_prospero/%s/db/user/savedata.db", uid);
+    struct stat st;
+    if (stat(db_path, &st) < 0) {
+        garlic_log("[Transfer] No save list database at %s\n", db_path);
+        return;
+    }
+
+    char ts[32], backup_dir[MAX_PATH_LEN], backup[MAX_PATH_LEN];
+    timestamp(ts, sizeof(ts));
+    snprintf(backup_dir, sizeof(backup_dir), "%s/%s/db", BACKUP_ROOT, uid);
+    mkdir_p(backup_dir);
+    snprintf(backup, sizeof(backup), "%s/%s_savedata.db", backup_dir, ts);
+    if (copy_file(db_path, backup) < 0) {
+        garlic_log("[Transfer] Backing up %s failed (errno %d), save list not changed\n",
+                   db_path, errno);
+        return;
+    }
+    garlic_log("[Transfer] Save list backup: %s\n", backup);
+
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK) {
+        garlic_log("[Transfer] Opening %s failed: %s\n", db_path, db ? sqlite3_errmsg(db) : "?");
+        if (db) sqlite3_close(db);
+        return;
+    }
+    sqlite3_busy_timeout(db, 5000);
+    sqlite3_stmt *up = NULL;
+    if (sqlite3_prepare_v2(db,
+            "UPDATE savedata SET "
+            "sub_title=(SELECT sub_title FROM savedata WHERE title_id=?1 AND dir_name=?3),"
+            "detail=(SELECT detail FROM savedata WHERE title_id=?1 AND dir_name=?3),"
+            "user_param=(SELECT user_param FROM savedata WHERE title_id=?1 AND dir_name=?3),"
+            "mtime=(SELECT mtime FROM savedata WHERE title_id=?1 AND dir_name=?3) "
+            "WHERE title_id=?2 AND dir_name=?4 AND "
+            "EXISTS (SELECT 1 FROM savedata WHERE title_id=?1 AND dir_name=?3)",
+            -1, &up, NULL) != SQLITE_OK) {
+        garlic_log("[Transfer] Save list update not prepared: %s\n", sqlite3_errmsg(db));
+        sqlite3_close(db);
+        return;
+    }
+    int updated = 0;
+    sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL);
+    for (int i = 0; i < g_done_count; i++) {
+        /* Rows are keyed by the save's directory name, which is the image
+         * name without "sdimg_". Try that first, then the full names. */
+        const char *src_full = g_done_src[i], *dst_full = g_done_dst[i];
+        const char *src_dir = strncmp(src_full, "sdimg_", 6) ? src_full : src_full + 6;
+        const char *dst_dir = strncmp(dst_full, "sdimg_", 6) ? dst_full : dst_full + 6;
+        log_db_row(db, SRC_TITLE, src_dir);
+        log_db_row(db, DST_TITLE, dst_dir);
+        for (int n = 0; n < 2; n++) {
+            const char *a = n ? src_full : src_dir, *b = n ? dst_full : dst_dir;
+            if (n == 1 && a == src_dir && b == dst_dir) break;
+            sqlite3_reset(up);
+            sqlite3_bind_text(up, 1, SRC_TITLE, -1, SQLITE_STATIC);
+            sqlite3_bind_text(up, 2, DST_TITLE, -1, SQLITE_STATIC);
+            sqlite3_bind_text(up, 3, a, -1, SQLITE_STATIC);
+            sqlite3_bind_text(up, 4, b, -1, SQLITE_STATIC);
+            if (sqlite3_step(up) != SQLITE_DONE) {
+                garlic_log("[Transfer] Save list update for %s failed: %s\n", b,
+                           sqlite3_errmsg(db));
+                continue;
+            }
+            if (sqlite3_changes(db) > 0) {
+                updated++;
+                log_db_row(db, DST_TITLE, b);
+                break;
+            }
+        }
+    }
+    sqlite3_finalize(up);
+    if (sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+        garlic_log("[Transfer] Save list commit failed: %s\n", sqlite3_errmsg(db));
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        updated = 0;
+    }
+    sqlite3_close(db);
+    garlic_log("[Transfer] Save list: %d of %d entries updated\n", updated, g_done_count);
+}
+
 /* ── Per user ──────────────────────────────────────────────────── */
 static image_t g_src[MAX_IMAGES], g_dst[MAX_IMAGES];
+
+static void note_done(const image_t *src, const image_t *dst, int *done) {
+    (*done)++;
+    if (g_done_count < MAX_IMAGES) {
+        snprintf(g_done_src[g_done_count], sizeof(g_done_src[0]), "%s", src->name);
+        snprintf(g_done_dst[g_done_count], sizeof(g_done_dst[0]), "%s", dst->name);
+        g_done_count++;
+    }
+}
 
 static void transfer_user(const char *uid, int *done, int *failed, int *users) {
     char src_dir[MAX_PATH_LEN], dst_dir[MAX_PATH_LEN];
@@ -613,6 +731,7 @@ static void transfer_user(const char *uid, int *done, int *failed, int *users) {
         return;
     }
     (*users)++;
+    g_done_count = 0;
 
     /* Pair saves with the same name. If that leaves exactly one save on each
      * side, pair those two. */
@@ -621,7 +740,7 @@ static void transfer_user(const char *uid, int *done, int *failed, int *users) {
         for (int j = 0; j < nd; j++) {
             if (!dst_used[j] && strcmp(g_src[i].name, g_dst[j].name) == 0) {
                 src_used[i] = dst_used[j] = 1;
-                if (transfer_pair(uid, &g_src[i], &g_dst[j]) == 0) (*done)++;
+                if (transfer_pair(uid, &g_src[i], &g_dst[j]) == 0) note_done(&g_src[i], &g_dst[j], done);
                 else (*failed)++;
                 break;
             }
@@ -631,7 +750,7 @@ static void transfer_user(const char *uid, int *done, int *failed, int *users) {
     for (int i = 0; i < ns; i++) if (!src_used[i]) { src_left++; si = i; }
     for (int j = 0; j < nd; j++) if (!dst_used[j]) { dst_left++; di = j; }
     if (src_left == 1 && dst_left == 1) {
-        if (transfer_pair(uid, &g_src[si], &g_dst[di]) == 0) (*done)++;
+        if (transfer_pair(uid, &g_src[si], &g_dst[di]) == 0) note_done(&g_src[si], &g_dst[di], done);
         else (*failed)++;
     } else if (src_left) {
         for (int i = 0; i < ns; i++)
@@ -641,6 +760,7 @@ static void transfer_user(const char *uid, int *done, int *failed, int *users) {
         notify("%d %s save(s) had no matching %s save. See %s/log.txt",
                src_left, SRC_TITLE, DST_TITLE, WORK_ROOT);
     }
+    update_save_list(uid);
 }
 
 /* ── Main ──────────────────────────────────────────────────────── */

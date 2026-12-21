@@ -25,19 +25,24 @@ PS4_LIBS    := -lkernel -lSceSystemService -lSceUserService
 PS4_SRCS    := src/ps4/main.c src/ps4/http.c src/ps4/worker.c src/ps4/savedata.c
 
 # GTA VI Save Transfer (one-shot PPSA38500 -> PPSA01547)
-TRANSFER_VERSION ?= v1.0.0-test3
+TRANSFER_VERSION ?= v1.0.0-test4
 TRANSFER_ELF  := gta6-save-transfer.elf
 TRANSFER_SRCS := src/transfer/transfer_main.c src/ps5/savedata.c src/ps5/chives.c \
                  src/ps5/chives_io.c src/ps5/metadata_layout.c src/ps5/pfs_rebuild.c \
                  src/util.c src/log.c
-TRANSFER_CFLAGS := -O2 -Wall -D_BSD_SOURCE -std=gnu11 -Isrc -Isrc/ps5 \
+TRANSFER_CFLAGS := -O2 -Wall -D_BSD_SOURCE -std=gnu11 -Isrc -Isrc/ps5 -Ithird_party/sqlite \
                    -I$(PS5_PAYLOAD_SDK)/target/include \
                    -DTRANSFER_VERSION=\"$(TRANSFER_VERSION)\" \
                    -DLOG_PATH=\"/data/gta6-save-transfer/log.txt\"
 
+SQLITE_FLAGS := -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_WAL -w
+
 transfer: $(TRANSFER_ELF)
 
-$(TRANSFER_ELF): $(TRANSFER_SRCS)
+third_party/sqlite/sqlite3.o: third_party/sqlite/sqlite3.c
+	$(PS5_CC) -O2 -D_BSD_SOURCE -std=gnu11 -I$(PS5_PAYLOAD_SDK)/target/include $(SQLITE_FLAGS) -c -o $@ $<
+
+$(TRANSFER_ELF): $(TRANSFER_SRCS) third_party/sqlite/sqlite3.o
 	$(PS5_CC) $(TRANSFER_CFLAGS) $(PS5_LDFLAGS) -o $@ $^ $(PS5_LIBS)
 
 # Default: build both
@@ -55,6 +60,6 @@ garlic-worker-ps4.elf: $(PS4_SRCS) $(SHARED_SRCS)
 	$(PS4_CC) $(PS4_CFLAGS) $(PS4_LDFLAGS) -o $@ $^ $(PS4_LIBS)
 
 clean:
-	rm -f garlic-worker-ps5.elf garlic-worker-ps4.elf $(TRANSFER_ELF)
+	rm -f garlic-worker-ps5.elf garlic-worker-ps4.elf $(TRANSFER_ELF) third_party/sqlite/sqlite3.o
 
 .PHONY: all ps5 ps4 transfer clean
