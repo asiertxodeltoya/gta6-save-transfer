@@ -22,7 +22,7 @@ For every user on the console that has both saves, and for each save pair:
 3. Mounts a copy of the `PPSA01547` save, replaces its files outside `sce_sys/` with those files, and checks every file's size.
 4. Only when all of that succeeded, writes the finished save back over the installed `PPSA01547` save.
 
-`sce_sys/` of the `PPSA01547` save (its `param.sfo`, region keystone and account) is never changed, so the save stays a valid save for the new version and your account. The `PPSA38500` save is only read and stays as it was.
+`sce_sys/` of the `PPSA01547` save (its region keystone, title ID and account) is kept, so the save stays a valid save for the new version and your account. Only the save's description in `param.sfo` (main title, subtitle, detail and list value) is copied from the `PPSA38500` save, so the game's load menu shows the transferred mission names. The `PPSA38500` save is only read and stays as it was.
 
 Saves are paired by name. If one save on each side is left over after that, those two are paired.
 

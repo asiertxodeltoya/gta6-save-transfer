@@ -29,8 +29,11 @@
  *      are replaced by the staged files, and every file is checked.
  *   4. Only then is the finished copy written back over the installed
  *      PPSA01547 image (temporary file + rename).
- * sce_sys/ of the PPSA01547 save (param.sfo, keystone, ...) is never
- * touched, so the save keeps its own title, region keystone and account.
+ * sce_sys/ of the PPSA01547 save (keystone, param.sfo, ...) is kept, so the
+ * save keeps its own title, region keystone and account. Only the save's
+ * description in param.sfo (MAINTITLE, SUBTITLE, DETAIL,
+ * SAVEDATA_LIST_PARAM) is copied from the PPSA38500 save, so the game's load
+ * menu shows the transferred progress.
  * The installed PPSA38500 save is only read.
  */
 
@@ -290,6 +293,145 @@ static int install_staged(const char *mnt) {
     return 0;
 }
 
+/* ── Save description (param.sfo) ──────────────────────────────── */
+/* The game's load menu shows each save's description from param.sfo, which
+ * stays with the PPSA01547 save. These fields are copied from the PPSA38500
+ * save; title ID, account, directory, size and keys are never copied. */
+static const char *const g_label_keys[] = {
+    "MAINTITLE", "SUBTITLE", "DETAIL", "SAVEDATA_LIST_PARAM",
+};
+
+typedef struct {
+    uint16_t key_off, fmt;
+    uint32_t len, max_len, data_off;
+} sfo_entry_t;
+
+static uint8_t g_src_sfo[0x8000];
+static int g_src_sfo_len;
+
+/* Find a key; returns the entry index or -1. Checks every bound. */
+static int sfo_find(const uint8_t *sfo, int size, const char *name, sfo_entry_t *out) {
+    if (size < 20 || memcmp(sfo, "\0PSF", 4)) return -1;
+    uint32_t keys, data, count;
+    memcpy(&keys, sfo + 8, 4);
+    memcpy(&data, sfo + 12, 4);
+    memcpy(&count, sfo + 16, 4);
+    if (count > (uint32_t)(size - 20) / 16 || keys < 20 + count * 16 || keys > data ||
+        data > (uint32_t)size)
+        return -1;
+    for (uint32_t i = 0; i < count; i++) {
+        sfo_entry_t e;
+        const uint8_t *p = sfo + 20 + i * 16;
+        memcpy(&e.key_off, p, 2);
+        memcpy(&e.fmt, p + 2, 2);
+        memcpy(&e.len, p + 4, 4);
+        memcpy(&e.max_len, p + 8, 4);
+        memcpy(&e.data_off, p + 12, 4);
+        if (keys + e.key_off >= data || e.len > e.max_len ||
+            (uint64_t)data + e.data_off + e.max_len > (uint64_t)size)
+            return -1;
+        const char *k = (const char *)sfo + keys + e.key_off;
+        if (strnlen(k, data - keys - e.key_off) == data - keys - e.key_off) return -1;
+        if (strcmp(k, name) == 0) {
+            *out = e;
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static void sfo_log_value(const char *label, const uint8_t *sfo, int size, const char *name) {
+    sfo_entry_t e;
+    if (sfo_find(sfo, size, name, &e) < 0) {
+        garlic_log("[Transfer]   %s %s: (none)\n", label, name);
+        return;
+    }
+    uint32_t data;
+    memcpy(&data, sfo + 12, 4);
+    const uint8_t *v = sfo + data + e.data_off;
+    if (e.fmt == 0x0404 && e.len >= 4) {
+        uint32_t n;
+        memcpy(&n, v, 4);
+        garlic_log("[Transfer]   %s %s: %u\n", label, name, n);
+    } else {
+        char text[200];
+        uint32_t n = e.len < sizeof(text) - 1 ? e.len : sizeof(text) - 1;
+        for (uint32_t i = 0; i < n; i++) text[i] = (v[i] >= 0x20 && v[i] < 0x7f) ? v[i] : (v[i] ? '?' : ' ');
+        text[n] = 0;
+        garlic_log("[Transfer]   %s %s: %s\n", label, name, text);
+    }
+}
+
+/* Remember the source save's param.sfo while it is mounted. */
+static void capture_source_sfo(const char *mnt) {
+    char path[MAX_PATH_LEN];
+    snprintf(path, sizeof(path), "%s/sce_sys/param.sfo", mnt);
+    int from_blob = 0;
+    g_src_sfo_len = read_effective_param_sfo(path, g_src_sfo, sizeof(g_src_sfo), &from_blob);
+    if (g_src_sfo_len <= 0) {
+        garlic_log("[Transfer] %s param.sfo not readable (%d)\n", SRC_TITLE, g_src_sfo_len);
+        g_src_sfo_len = 0;
+        return;
+    }
+    garlic_log("[Transfer] %s param.sfo %d bytes%s\n", SRC_TITLE, g_src_sfo_len,
+               from_blob ? " (PS5PARAM)" : "");
+    for (size_t i = 0; i < sizeof(g_label_keys) / sizeof(g_label_keys[0]); i++)
+        sfo_log_value(SRC_TITLE, g_src_sfo, g_src_sfo_len, g_label_keys[i]);
+}
+
+/* Copy the description fields into the mounted target's param.sfo.
+ * Only saves whose real param.sfo is the file in sce_sys/ are changed;
+ * a save that keeps it in the PS5PARAM header is left as it was. */
+static void copy_description(const char *mnt) {
+    if (!g_src_sfo_len) return;
+    char path[MAX_PATH_LEN];
+    snprintf(path, sizeof(path), "%s/sce_sys/param.sfo", mnt);
+    static uint8_t dst[0x8000];
+    int from_blob = 0;
+    int size = read_effective_param_sfo(path, dst, sizeof(dst), &from_blob);
+    if (size <= 0) {
+        garlic_log("[Transfer] %s param.sfo not readable (%d), description not copied\n",
+                   DST_TITLE, size);
+        return;
+    }
+    if (from_blob) {
+        garlic_log("[Transfer] %s keeps param.sfo in PS5PARAM, description not copied\n",
+                   DST_TITLE);
+        return;
+    }
+    for (size_t i = 0; i < sizeof(g_label_keys) / sizeof(g_label_keys[0]); i++)
+        sfo_log_value(DST_TITLE " before", dst, size, g_label_keys[i]);
+
+    uint32_t src_data, dst_data;
+    memcpy(&src_data, g_src_sfo + 12, 4);
+    memcpy(&dst_data, dst + 12, 4);
+    int changed = 0;
+    for (size_t i = 0; i < sizeof(g_label_keys) / sizeof(g_label_keys[0]); i++) {
+        sfo_entry_t s, d;
+        if (sfo_find(g_src_sfo, g_src_sfo_len, g_label_keys[i], &s) < 0) continue;
+        int di = sfo_find(dst, size, g_label_keys[i], &d);
+        if (di < 0 || s.fmt != d.fmt || s.len > d.max_len) {
+            garlic_log("[Transfer] %s does not fit, kept as it was\n", g_label_keys[i]);
+            continue;
+        }
+        uint8_t *dv = dst + dst_data + d.data_off;
+        memset(dv, 0, d.max_len);
+        memcpy(dv, g_src_sfo + src_data + s.data_off, s.len);
+        memcpy(dst + 20 + di * 16 + 4, &s.len, 4);
+        changed = 1;
+    }
+    if (!changed) return;
+    int fd = open(path, O_WRONLY);
+    if (fd < 0 || pwrite(fd, dst, size, 0) != size || fsync(fd) < 0) {
+        garlic_log("[Transfer] Writing %s param.sfo failed (errno %d)\n", DST_TITLE, errno);
+        if (fd >= 0) close(fd);
+        return;
+    }
+    close(fd);
+    for (size_t i = 0; i < sizeof(g_label_keys) / sizeof(g_label_keys[0]); i++)
+        sfo_log_value(DST_TITLE " after", dst, size, g_label_keys[i]);
+}
+
 /* ── Mounting ──────────────────────────────────────────────────── */
 static void log_image(const char *label, const char *img) {
     struct stat st;
@@ -383,11 +525,13 @@ static int transfer_pair(const char *uid, const image_t *src, const image_t *dst
     delete_recursive(STAGE_DIR);
     mkdir_p(STAGE_DIR);
     g_entry_count = 0;
+    g_src_sfo_len = 0;
     if (mount_copy(SRC_TITLE, src, work, sizeof(work)) != 0) {
         garlic_log("[Transfer] Mounting the %s save failed\n", SRC_TITLE);
         goto out;
     }
     int staged = stage_tree(save_get_mount_point(), "");
+    capture_source_sfo(save_get_mount_point());
     unmount_copy(work);
     if (staged < 0) goto out;
     int files = 0;
@@ -417,6 +561,7 @@ static int transfer_pair(const char *uid, const image_t *src, const image_t *dst
     }
     const char *mnt = save_get_mount_point();
     int ok = clear_save_data(mnt) == 0 && install_staged(mnt) == 0;
+    if (ok) copy_description(mnt);
     if (save_unmount() != 0) ok = 0;
     if (!ok) goto out;
 
