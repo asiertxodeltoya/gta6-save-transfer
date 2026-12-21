@@ -21,7 +21,6 @@ GTA VI Save Transfer is a modified version of **garlic-worker** by earthonion.
 - `README.md` replaced; the original is kept as `README.upstream.md`.
 - Removed the prebuilt `garlic-worker-ps4.elf` and `garlic-worker-ps5.elf`
   binaries; they are not part of this project's releases.
-
 - Added `third_party/sqlite/` (SQLite 3.55.0 amalgamation, public domain,
   unmodified) to update the console's save list database.
 
