@@ -4,6 +4,12 @@ A one-shot PS5 payload that copies your GTA VI save data from **PPSA38500** into
 
 Send `gta6-save-transfer.elf` to your ELF loader. It runs once, shows its progress as PS5 notifications and exits. There is no menu and nothing to set up.
 
+## Firmware
+
+- Version 1.0.0 was confirmed working by a tester on a base PS5 on firmware **9.60**. The transfer itself is unchanged in 1.1.0.
+- Version 1.1.0 is built to start on firmware **14.23, 14.40 and 14.42** as well, where version 1.0.0 stopped without a message. Version 1.1.0 has only been checked on a PC so far, not on a console.
+- If a save cannot be opened on your firmware, the transfer stops before it writes to that save. Please open an issue with `/data/gta6-save-transfer/log.txt`, or say so if nothing appears at all.
+
 ## Before you start
 
 - Your console must be jailbroken and running an ELF loader (elfldr or similar).
@@ -11,6 +17,7 @@ Send `gta6-save-transfer.elf` to your ELF loader. It runs once, shows its progre
   - old version: `PPSA38500`, holding the progress you want to keep
   - new version: `PPSA01547`: start it once and save, so a save exists
 - **Close GTA VI** (both versions) before you send the payload.
+- **Run it only once.** Every run replaces your current `PPSA01547` saves with the `PPSA38500` ones, so if you have played on since the last transfer, that newer progress is only left in the backup folder.
 - About 3 × the size of one save must be free on the console's internal storage (`/data`).
 - For every save slot used in `PPSA38500`, save once into the same slot in `PPSA01547`. Saving the same early progress into each slot is fine: the transfer replaces it. Slots that only exist in `PPSA38500` are skipped.
 
@@ -37,13 +44,13 @@ Each backup is the untouched encrypted save image as it was before the transfer.
 
 ## Building
 
-Requires the [PS5 Payload SDK](https://github.com/ps5-payload-dev/sdk) (release builds use v0.50) and LLVM/Clang 18.
+Requires LLVM/Clang 18 and the [PS5 Payload SDK](https://github.com/ps5-payload-dev/sdk), built from its source at commit `ca939c8d983adfce23df9d58d803695452424e3b`, which release builds use (`make DESTDIR=/path/to/ps5-payload-sdk install` in the SDK source). Do not use the SDK's v0.50 release or older: payloads built with it stop without a message on firmware 14.23 and later.
 
 ```sh
-make transfer PS5_PAYLOAD_SDK=/path/to/ps5-payload-sdk
+make transfer check-elf PS5_PAYLOAD_SDK=/path/to/ps5-payload-sdk
 ```
 
-This produces `gta6-save-transfer.elf`. Every release ELF is built by GitHub Actions from the tagged source in this repository; the release notes name the commit, and a `.sha256` file is attached.
+This produces `gta6-save-transfer.elf`; `check-elf` makes sure that the SDK used knows firmware 14.23, 14.40 and 14.42. Every release ELF is built by GitHub Actions from the tagged source in this repository; the release notes name the commit, and a `.sha256` file is attached.
 
 The transfer code is in [`src/transfer/transfer_main.c`](src/transfer/transfer_main.c). Everything else under `src/` is the unchanged garlic-worker save engine.
 

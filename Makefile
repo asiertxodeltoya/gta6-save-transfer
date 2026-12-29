@@ -25,7 +25,7 @@ PS4_LIBS    := -lkernel -lSceSystemService -lSceUserService
 PS4_SRCS    := src/ps4/main.c src/ps4/http.c src/ps4/worker.c src/ps4/savedata.c
 
 # GTA VI Save Transfer (one-shot PPSA38500 -> PPSA01547)
-TRANSFER_VERSION ?= v1.0.0
+TRANSFER_VERSION ?= v1.1.0
 TRANSFER_ELF  := gta6-save-transfer.elf
 TRANSFER_SRCS := src/transfer/transfer_main.c src/ps5/savedata.c src/ps5/chives.c \
                  src/ps5/chives_io.c src/ps5/metadata_layout.c src/ps5/pfs_rebuild.c \
@@ -45,6 +45,15 @@ third_party/sqlite/sqlite3.o: third_party/sqlite/sqlite3.c
 $(TRANSFER_ELF): $(TRANSFER_SRCS) third_party/sqlite/sqlite3.o
 	$(PS5_CC) $(TRANSFER_CFLAGS) $(PS5_LDFLAGS) -o $@ $^ $(PS5_LIBS)
 
+# A payload built with an older SDK stops without a message on firmware that SDK does not know
+OBJDUMP ?= llvm-objdump-18
+check-elf: $(TRANSFER_ELF)
+	@command -v $(OBJDUMP) >/dev/null || { echo "$(OBJDUMP) not found"; exit 1; }
+	for v in 0x14230000 0x14400000 0x14420000; do \
+	    $(OBJDUMP) -d $(TRANSFER_ELF) | grep -q "\$$$$v" || \
+	    { echo "$(TRANSFER_ELF): the SDK used does not know firmware $$v"; exit 1; }; \
+	done; echo "ELF CHECK: passed"
+
 # Default: build both
 all: ps5 ps4
 
@@ -62,4 +71,4 @@ garlic-worker-ps4.elf: $(PS4_SRCS) $(SHARED_SRCS)
 clean:
 	rm -f garlic-worker-ps5.elf garlic-worker-ps4.elf $(TRANSFER_ELF) third_party/sqlite/sqlite3.o
 
-.PHONY: all ps5 ps4 transfer clean
+.PHONY: all ps5 ps4 transfer check-elf clean

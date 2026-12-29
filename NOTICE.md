@@ -7,7 +7,7 @@ GTA VI Save Transfer is a modified version of **garlic-worker** by earthonion.
 - Licence: GNU General Public License version 3 (see `LICENSE`). The upstream
   git history is kept in this repository.
 
-## Changes, made by kerrdec97 on 19 December 2026
+## Changes, made by kerrdec97 from 19 December 2026
 
 - Added `src/transfer/transfer_main.c`: a one-shot payload that copies GTA VI
   save data from PPSA38500 into the existing PPSA01547 save of the same user,
@@ -17,7 +17,11 @@ GTA VI Save Transfer is a modified version of **garlic-worker** by earthonion.
   `chives.c`, `chives_io.c`, `metadata_layout.c`, `pfs_rebuild.c`, `util.c`,
   `log.c`), with the log written to `/data/gta6-save-transfer/log.txt`.
 - `.github/workflows/build.yml`: replaced with a build of the transfer payload
-  on the pinned PS5 payload SDK v0.50, attaching the ELF to tagged releases.
+  on a pinned PS5 payload SDK, attaching the ELF to tagged releases. Since
+  29 December 2026 (v1.1.0) that SDK is built from its source at commit
+  `ca939c8d983adfce23df9d58d803695452424e3b` instead of the v0.50 release, so
+  the payload can start on firmware 14.23, 14.40 and 14.42 (not tried on a
+  console yet); `make check-elf` checks that the SDK knows these versions.
 - `README.md` replaced; the original is kept as `README.upstream.md`.
 - Removed the prebuilt `garlic-worker-ps4.elf` and `garlic-worker-ps5.elf`
   binaries; they are not part of this project's releases.
